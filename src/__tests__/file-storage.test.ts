@@ -9,6 +9,9 @@ import { isStoredImage } from "@/lib/hero-slide-rules";
 const put = vi.fn(async (pathname: string) => ({ url: `https://abc123.public.blob.vercel-storage.com/${pathname}` }));
 vi.mock("@vercel/blob", () => ({ put: (...a: unknown[]) => put(...(a as [string])) }));
 
+let fakePool: { query: ReturnType<typeof vi.fn> } | null = null;
+vi.mock("@/lib/db", () => ({ getDbPool: () => fakePool }));
+
 const BLOB = "https://abc123.public.blob.vercel-storage.com";
 
 describe("Blob upload URLs", () => {
@@ -48,6 +51,7 @@ describe("saveUpload / readStoredImage", () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "storage-"));
     cwd = vi.spyOn(process, "cwd").mockReturnValue(tmp);
     put.mockClear();
+    fakePool = null;
   });
   afterEach(() => {
     cwd.mockRestore();
@@ -67,6 +71,34 @@ describe("saveUpload / readStoredImage", () => {
     expect((await readStoredImage(url))?.toString()).toBe("img");
     expect(await readStoredImage("/uploads/../package.json")).toBeNull();
     expect(await readStoredImage("/src/data/x.json")).toBeNull();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("stores and reads uploads in PostgreSQL when a database is configured without a Blob token", async () => {
+    vi.stubEnv("BLOB_READ_WRITE_TOKEN", "");
+    vi.stubEnv("VERCEL", "1");
+    const rows = new Map<string, { content_type: string; data: Buffer }>();
+    fakePool = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.startsWith("INSERT INTO uploaded_images")) {
+          const [p, ct, data] = params as [string, string, Buffer];
+          rows.set(p, { content_type: ct, data });
+          return { rows: [] };
+        }
+        if (sql.startsWith("SELECT data FROM uploaded_images")) {
+          const [p] = params as [string];
+          const row = rows.get(p);
+          return { rows: row ? [{ data: row.data }] : [] };
+        }
+        return { rows: [] };
+      }),
+    };
+    const { saveUpload, readStoredImage, storageMode } = await import("@/lib/file-storage");
+    expect(storageMode()).toBe("db");
+    const url = await saveUpload("hero", "db-1.webp", Buffer.from("dbimg"), "image/webp");
+    expect(url).toBe("/uploads/hero/db-1.webp");
+    expect((await readStoredImage(url))?.toString()).toBe("dbimg");
+    expect(await readStoredImage("/uploads/../package.json")).toBeNull();
     expect(put).not.toHaveBeenCalled();
   });
 

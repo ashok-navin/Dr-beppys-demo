@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
 import { UPLOAD_MIME_TYPES, UPLOAD_SECURITY_HEADERS, resolveInside } from "@/lib/image-upload";
+import { readStoredImage } from "@/lib/file-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -17,23 +18,31 @@ export async function GET(
     const { slug } = await context.params;
     const uploadsDir = path.join(process.cwd(), "public", "uploads");
 
+    const rel = slug.join("/");
+
     // Containment check on the resolved path (no regex stripping)
-    const filePath = resolveInside(uploadsDir, slug.join("/"));
+    const filePath = resolveInside(uploadsDir, rel);
     if (!filePath) return notFound();
 
     const contentType = UPLOAD_MIME_TYPES[path.extname(filePath).toLowerCase()];
     if (!contentType) return notFound();
 
-    let stat: fs.Stats;
+    let fileBuffer: Buffer | null = null;
     try {
-      stat = fs.statSync(filePath);
+      const stat = fs.statSync(filePath);
+      if (stat.isFile()) {
+        fileBuffer = fs.readFileSync(filePath);
+      }
     } catch {
-      return notFound();
+      // Not on local disk; fall back to PostgreSQL storage when configured
     }
-    if (!stat.isFile()) return notFound();
 
-    const fileBuffer = fs.readFileSync(filePath);
-    return new NextResponse(fileBuffer, {
+    if (!fileBuffer) {
+      fileBuffer = await readStoredImage(`/uploads/${rel}`);
+    }
+    if (!fileBuffer) return notFound();
+
+    return new NextResponse(new Uint8Array(fileBuffer), {
       status: 200,
       headers: {
         ...UPLOAD_SECURITY_HEADERS,

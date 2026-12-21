@@ -1,13 +1,15 @@
 /**
  * Where uploaded images live (server only).
  *  - BLOB_READ_WRITE_TOKEN set → Vercel Blob (permanent; survives deploys). Use this on Vercel.
- *  - otherwise → public/uploads on local disk (development, or a server with a persistent disk).
- * On Vercel without a token, uploads are refused with a clear message, because files written to
- * Vercel's disk disappear at the next deploy.
+ *  - DATABASE_URL / DB_PASSWORD set → PostgreSQL `uploaded_images` table (permanent on Supabase/Postgres).
+ *  - otherwise → public/uploads on local disk (local development without a DB, or persistent disk).
+ * On Vercel without Blob or a database, uploads are refused with a clear message, because files
+ * written to Vercel's disk disappear at the next deploy.
  */
 import fs from "fs";
 import path from "path";
 import { put } from "@vercel/blob";
+import { getDbPool } from "./db";
 import { resolveInside } from "./image-upload";
 import { blobUploadPath } from "./stored-image-url";
 
@@ -17,8 +19,10 @@ const PUBLIC_DIR = () => path.join(process.cwd(), "public");
 const MAX_READ_BYTES = 25 * 1024 * 1024;
 const YEAR_SECONDS = 60 * 60 * 24 * 365;
 
-export function storageMode(): "blob" | "local" {
-  return process.env.BLOB_READ_WRITE_TOKEN?.trim() ? "blob" : "local";
+export function storageMode(): "blob" | "db" | "local" {
+  if (process.env.BLOB_READ_WRITE_TOKEN?.trim()) return "blob";
+  if (getDbPool()) return "db";
+  return "local";
 }
 
 /** Why uploads can't be saved right now, or null when they can. */
@@ -55,6 +59,17 @@ export async function saveUpload(folder: UploadFolder, filename: string, data: B
     return blob.url;
   }
 
+  if (storageMode() === "db") {
+    const pool = getDbPool()!;
+    await pool.query(
+      `INSERT INTO uploaded_images (path, content_type, data)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (path) DO UPDATE SET content_type = EXCLUDED.content_type, data = EXCLUDED.data`,
+      [rel, contentType, data]
+    );
+    return `/uploads/${rel}`;
+  }
+
   const dir = path.join(PUBLIC_DIR(), "uploads", folder);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, filename), data);
@@ -88,6 +103,17 @@ export async function readStoredImage(url: string): Promise<Buffer | null> {
     return null;
   }
   const abs = resolveInside(PUBLIC_DIR(), rel);
-  if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
-  return fs.readFileSync(abs);
+  if (!abs) return null;
+  if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+    return fs.readFileSync(abs);
+  }
+  if (rel.startsWith("uploads/")) {
+    const dbPath = rel.slice("uploads/".length).replace(/\\/g, "/");
+    const pool = getDbPool();
+    if (pool && dbPath) {
+      const res = await pool.query("SELECT data FROM uploaded_images WHERE path = $1 LIMIT 1", [dbPath]);
+      if (res.rows[0]?.data) return Buffer.from(res.rows[0].data);
+    }
+  }
+  return null;
 }
